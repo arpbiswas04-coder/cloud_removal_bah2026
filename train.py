@@ -1,4 +1,6 @@
 import os
+import torch.multiprocessing as mp
+mp.set_start_method('spawn', force=True)
 import time
 import argparse
 import yaml
@@ -11,7 +13,7 @@ from torch.utils.data import DataLoader
 from torch.nn import functional as F
 import torchvision.models as models
 from skimage.metrics import peak_signal_noise_ratio as psnr, structural_similarity as ssim
-
+from torch.cuda.amp import autocast, GradScaler
 from data_manager import TrainDataset
 from data.sen12mscr_dataset import SEN12MSCRDataset
 from models.gen.SPANet import Generator
@@ -79,9 +81,10 @@ def parse_args():
     parser.add_argument('--use_sar', action='store_true', default=False)
     parser.add_argument('--in_channels', type=int, default=-1)
     parser.add_argument('--max_samples', type=int, default=3000)
-    parser.add_argument('--dataroot', type=str, default='./data/RICE')
+    parser.add_argument('--dataroot', type=str, default='./pretrained_models')
     parser.add_argument('--name', type=str, default='baseline')
     parser.add_argument('--n_epochs', type=int, default=0)
+    parser.add_argument('--pretrained', type=str, default=None)
     return parser.parse_args()
 
 def train():
@@ -101,7 +104,7 @@ def train():
     if args.n_epochs > 0:
         config.epoch = args.n_epochs
     config.datasets_dir = args.dataroot
-    if config.datasets_dir.endswith('RICE_DATASET'):
+    if config.datasets_dir.endswith('RICE_DATASET') or config.datasets_dir.endswith('pretrained_models'):
         config.datasets_dir = os.path.join(config.datasets_dir, 'RICE1')
     config.out_dir = os.path.join(config.out_dir, args.name)
     os.makedirs(config.out_dir, exist_ok=True)
@@ -117,8 +120,8 @@ def train():
     validation_size = len(dataset) - train_size
     train_dataset, validation_dataset = torch.utils.data.random_split(dataset, [train_size, validation_size])
     
-    training_data_loader = DataLoader(dataset=train_dataset, num_workers=config.threads, batch_size=config.batchsize, shuffle=True)
-    validation_data_loader = DataLoader(dataset=validation_dataset, num_workers=config.threads, batch_size=config.validation_batchsize, shuffle=False)
+    training_data_loader = DataLoader(dataset=train_dataset, num_workers=0, batch_size=4, shuffle=True, pin_memory=False, persistent_workers=False)
+    validation_data_loader = DataLoader(dataset=validation_dataset, num_workers=0, batch_size=4, shuffle=False, pin_memory=False, persistent_workers=False)
 
     print('===> Loading models')
     device = torch.device("cuda" if config.cuda and torch.cuda.is_available() else "cpu")
@@ -128,27 +131,39 @@ def train():
     dis = Discriminator(in_ch=config.in_ch, out_ch=config.out_ch, gpu_ids=config.gpu_ids).to(device)
     head = CloudDetectionHead(in_channels=config.in_ch).to(device)
     
-    # Pretrained weights loading with channel copy
-    if config.gen_init is not None and os.path.exists(config.gen_init):
-        print(f'Loading pretrained generator from {config.gen_init}')
-        state_dict = torch.load(config.gen_init)
-        model_dict = gen.state_dict()
+    # Generator init
+    def init_weights(m):
+        classname = m.__class__.__name__
+        if classname.find('Conv2d') != -1 or classname.find('ConvTranspose2d') != -1:
+            nn.init.kaiming_normal_(m.weight)
+            if hasattr(m, 'bias') and m.bias is not None:
+                nn.init.constant_(m.bias, 0.0)
+        elif classname.find('InstanceNorm') != -1:
+            if hasattr(m, 'weight') and m.weight is not None:
+                nn.init.constant_(m.weight, 1.0)
+            if hasattr(m, 'bias') and m.bias is not None:
+                nn.init.constant_(m.bias, 0.0)
+    gen.apply(init_weights)
+
+    # Discriminator pretrained loading
+    matched_dis_layers = 0
+    dis_pretrained_path = os.path.join(config.datasets_dir, 'dis_model_epoch_200.pth')
+    if args.pretrained:
+        dis_pretrained_path = args.pretrained.replace('gen_model', 'dis_model')
+        
+    if os.path.exists(dis_pretrained_path):
+        state_dict = torch.load(dis_pretrained_path, map_location=device, weights_only=True)
+        model_dict = dis.state_dict()
         for k, v in state_dict.items():
-            if k in model_dict:
-                if v.shape != model_dict[k].shape:
-                    print(f"Adapting weights for {k}")
-                    new_v = model_dict[k].clone()
-                    new_v[:, :v.shape[1]] = v
-                    # Copy nearest existing channel for extra channels
-                    for c in range(v.shape[1], new_v.shape[1]):
-                        new_v[:, c] = v[:, -1]
-                    model_dict[k] = new_v
-                else:
-                    model_dict[k] = v
-        gen.load_state_dict(model_dict)
+            if k in model_dict and v.shape == model_dict[k].shape:
+                model_dict[k] = v
+                matched_dis_layers += 1
+        dis.load_state_dict(model_dict)
 
     opt_gen = optim.Adam(list(gen.parameters()) + list(head.parameters()), lr=config.lr, betas=(config.beta1, 0.999), weight_decay=1e-5)
     opt_dis = optim.Adam(dis.parameters(), lr=config.lr, betas=(config.beta1, 0.999), weight_decay=1e-5)
+
+    scaler = GradScaler()
 
     criterionL1 = nn.L1Loss().to(device)
     criterionMSE = nn.MSELoss().to(device)
@@ -166,6 +181,21 @@ def train():
     total_iters = 0
     start_time = time.time()
     
+    print("=======================================")
+    print("VERIFICATION")
+    print(f"Dataroot being used: {config.datasets_dir}")
+    print(f"RICE version detected: {os.path.basename(config.datasets_dir)}")
+    print(f"Cloudy folder name found: {getattr(config, 'detected_input_dir', 'N/A')}")
+    print(f"Target folder name found: {getattr(config, 'detected_target_dir', 'N/A')}")
+    print(f"Number of training pairs: {getattr(config, 'train_size', 0)}")
+    print(f"Number of validation pairs: {getattr(config, 'val_size', 0)}")
+    print(f"Generator: randomly initialized with kaiming_normal_")
+    if matched_dis_layers > 0:
+        print(f"Discriminator: pretrained weights loaded ({matched_dis_layers} layers matched)")
+    else:
+        print(f"Discriminator: randomly initialized if no match")
+    print("=======================================")
+
     for epoch in range(1, config.epoch + 1):
         gen.train()
         head.train()
@@ -182,66 +212,81 @@ def train():
                     real_a = torch.cat([real_a, sar], dim=1)
             else:
                 real_a, real_b, _ = batch[0].to(device), batch[1].to(device), batch[2].to(device)
+
+            if total_iters == 1:
+                print("Input stats: min=", real_a.min().item(),
+                      "max=", real_a.max().item(),
+                      "shape=", real_a.shape,
+                      "device=", real_a.device)
+                print("Target stats: min=", real_b.min().item(),
+                      "max=", real_b.max().item())
             
             batchsize = real_a.size(0)
             
-            att, fake_b = gen(real_a)
-            pred_mask = head(real_a)
-            mask_sig = torch.sigmoid(pred_mask)
+            with autocast():
+                att, fake_b = gen(real_a)
+                pred_mask = head(real_a)
+                mask_sig = torch.sigmoid(pred_mask)
 
             ### Update D ###
             opt_dis.zero_grad()
-            fake_ab = torch.cat((real_a, fake_b), 1)
-            pred_fake_1, pred_fake_2 = dis(fake_ab.detach())
-            loss_d_fake = (criterionSoftplus(pred_fake_1).mean() + criterionSoftplus(pred_fake_2).mean()) / 2.0
+            with autocast():
+                fake_ab = torch.cat((real_a, fake_b.detach()), 1)
+                pred_fake_1, pred_fake_2 = dis(fake_ab)
+                loss_d_fake = (criterionSoftplus(pred_fake_1).mean() + criterionSoftplus(pred_fake_2).mean()) / 2.0
 
-            real_ab = torch.cat((real_a, real_b), 1)
-            pred_real_1, pred_real_2 = dis(real_ab)
-            loss_d_real = (criterionSoftplus(-pred_real_1).mean() + criterionSoftplus(-pred_real_2).mean()) / 2.0
+                real_ab = torch.cat((real_a, real_b), 1)
+                pred_real_1, pred_real_2 = dis(real_ab)
+                loss_d_real = (criterionSoftplus(-pred_real_1).mean() + criterionSoftplus(-pred_real_2).mean()) / 2.0
 
-            loss_d = loss_d_fake + loss_d_real
-            loss_d.backward()
+                loss_d = loss_d_fake + loss_d_real
+                
+            scaler.scale(loss_d).backward()
             if epoch % config.minimax == 0:
-                opt_dis.step()
+                scaler.step(opt_dis)
 
             ### Update G & Head ###
             opt_gen.zero_grad()
-            fake_ab = torch.cat((real_a, fake_b), 1)
-            pred_fake_1, pred_fake_2 = dis(fake_ab)
-            loss_g_gan = (criterionSoftplus(-pred_fake_1).mean() + criterionSoftplus(-pred_fake_2).mean()) / 2.0
+            with autocast():
+                fake_ab = torch.cat((real_a, fake_b), 1)
+                pred_fake_1, pred_fake_2 = dis(fake_ab)
+                loss_g_gan = (criterionSoftplus(-pred_fake_1).mean() + criterionSoftplus(-pred_fake_2).mean()) / 2.0
 
-            loss_g_l1 = criterionL1(fake_b, real_b) * config.lamb
-            
-            # Use generated mask as attention target
-            att_target = mask_sig.detach()
-            # If attention is multi-channel, match it
-            if att.shape[1] == 4:
-                att_target = att_target.repeat(1, 4, 1, 1)
-            elif att.shape[1] == 1:
-                pass
-            loss_g_att = criterionMSE(att, att_target) * 0.1
-            
-            loss_perceptual = vgg_loss_fn(fake_b, real_b) * 0.1
-            loss_spectral = spectral_consistency_loss(fake_b, real_b, mask_sig.detach()) * 0.05
-            
-            loss_g = loss_g_gan + loss_g_l1 + loss_g_att + loss_perceptual + loss_spectral
+                loss_g_l1 = criterionL1(fake_b, real_b) * config.lamb
+                
+                # Use generated mask as attention target
+                att_target = mask_sig.detach()
+                # If attention is multi-channel, match it
+                if att.shape[1] == 4:
+                    att_target = att_target.repeat(1, 4, 1, 1)
+                elif att.shape[1] == 1:
+                    pass
+                loss_g_att = criterionMSE(att, att_target) * 0.1
+                
+                loss_perceptual = vgg_loss_fn(fake_b, real_b) * 0.1
+                loss_spectral = spectral_consistency_loss(fake_b, real_b, mask_sig.detach()) * 0.05
+                
+                loss_g = loss_g_gan + loss_g_l1 + loss_g_att + loss_perceptual + loss_spectral
 
-            # Cloud head loss
-            head_loss = 0.0
-            if has_cloudsen:
-                idx = torch.randint(0, len(csen_images), (batchsize,))
-                c_img = csen_images[idx].to(device)
-                c_img_4 = c_img[:, [1, 2, 3, 7]]
-                if config.in_ch == 6:
-                    c_img_4 = torch.cat([c_img_4, torch.zeros(batchsize, 2, 256, 256).to(device)], dim=1)
-                c_mask = csen_masks[idx].to(device)
-                head_loss += F.binary_cross_entropy_with_logits(head(c_img_4), c_mask)
-            
-            pseudo_mask = (torch.abs(real_a[:, :3] - real_b[:, :3]).mean(dim=1, keepdim=True) > 0.2).float()
-            head_loss += F.binary_cross_entropy_with_logits(pred_mask, pseudo_mask)
+                # Cloud head loss
+                head_loss = 0.0
+                if has_cloudsen:
+                    idx = torch.randint(0, len(csen_images), (batchsize,))
+                    c_img = csen_images[idx].to(device)
+                    c_img_4 = c_img[:, [1, 2, 3, 7]]
+                    if config.in_ch == 6:
+                        c_img_4 = torch.cat([c_img_4, torch.zeros(batchsize, 2, 256, 256).to(device)], dim=1)
+                    c_mask = csen_masks[idx].to(device)
+                    head_loss += F.binary_cross_entropy_with_logits(head(c_img_4), c_mask)
+                
+                pseudo_mask = (torch.abs(real_a[:, :3] - real_b[:, :3]).mean(dim=1, keepdim=True) > 0.2).float()
+                head_loss += F.binary_cross_entropy_with_logits(pred_mask, pseudo_mask)
 
-            (loss_g + head_loss).backward()
-            opt_gen.step()
+                total_loss_g = loss_g + head_loss
+
+            scaler.scale(total_loss_g).backward()
+            scaler.step(opt_gen)
+            scaler.update()
 
             if total_iters % 10 == 0:
                 p, s = calculate_psnr_ssim(fake_b, real_b)
@@ -255,6 +300,7 @@ def train():
                       f"PSNR: {p:.2f} SSIM: {s:.3f} | ETA: {eta_hrs:.2f}h")
 
             if total_iters % 500 == 0:
+                torch.cuda.empty_cache()
                 gen.eval()
                 val_psnr, val_ssim = 0.0, 0.0
                 with torch.no_grad():
@@ -285,6 +331,7 @@ def train():
                     torch.save(gen.state_dict(), f"{config.out_dir}/gen_epoch_{epoch}.pth")
                     torch.save(dis.state_dict(), f"{config.out_dir}/dis_epoch_{epoch}.pth")
                 gen.train()
+                torch.cuda.empty_cache()
 
 if __name__ == '__main__':
     train()
