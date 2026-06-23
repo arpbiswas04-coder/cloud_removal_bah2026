@@ -81,6 +81,7 @@ def parse_args():
     parser.add_argument('--max_samples', type=int, default=3000)
     parser.add_argument('--dataroot', type=str, default='./data/RICE')
     parser.add_argument('--name', type=str, default='baseline')
+    parser.add_argument('--n_epochs', type=int, default=0)
     return parser.parse_args()
 
 def train():
@@ -96,8 +97,12 @@ def train():
         args.in_channels = 6 if args.use_sar else 4
         
     config.in_ch = args.in_channels
-    config.out_ch = 4 if args.dataset == 'sen12mscr' else 4 # both now output 4
+    config.out_ch = 4
+    if args.n_epochs > 0:
+        config.epoch = args.n_epochs
     config.datasets_dir = args.dataroot
+    if config.datasets_dir.endswith('RICE_DATASET'):
+        config.datasets_dir = os.path.join(config.datasets_dir, 'RICE1')
     config.out_dir = os.path.join(config.out_dir, args.name)
     os.makedirs(config.out_dir, exist_ok=True)
     os.makedirs('checkpoints', exist_ok=True)
@@ -116,9 +121,12 @@ def train():
     validation_data_loader = DataLoader(dataset=validation_dataset, num_workers=config.threads, batch_size=config.validation_batchsize, shuffle=False)
 
     print('===> Loading models')
-    gen = Generator(gpu_ids=config.gpu_ids, in_ch=config.in_ch).cuda()
-    dis = Discriminator(in_ch=config.in_ch, out_ch=config.out_ch, gpu_ids=config.gpu_ids).cuda()
-    head = CloudDetectionHead(in_channels=config.in_ch).cuda()
+    device = torch.device("cuda" if config.cuda and torch.cuda.is_available() else "cpu")
+    if device.type == 'cpu':
+        config.gpu_ids = []
+    gen = Generator(gpu_ids=config.gpu_ids, in_ch=config.in_ch, out_ch=config.out_ch).to(device)
+    dis = Discriminator(in_ch=config.in_ch, out_ch=config.out_ch, gpu_ids=config.gpu_ids).to(device)
+    head = CloudDetectionHead(in_channels=config.in_ch).to(device)
     
     # Pretrained weights loading with channel copy
     if config.gen_init is not None and os.path.exists(config.gen_init):
@@ -142,10 +150,10 @@ def train():
     opt_gen = optim.Adam(list(gen.parameters()) + list(head.parameters()), lr=config.lr, betas=(config.beta1, 0.999), weight_decay=1e-5)
     opt_dis = optim.Adam(dis.parameters(), lr=config.lr, betas=(config.beta1, 0.999), weight_decay=1e-5)
 
-    criterionL1 = nn.L1Loss().cuda()
-    criterionMSE = nn.MSELoss().cuda()
-    criterionSoftplus = nn.Softplus().cuda()
-    vgg_loss_fn = VGGLoss().cuda()
+    criterionL1 = nn.L1Loss().to(device)
+    criterionMSE = nn.MSELoss().to(device)
+    criterionSoftplus = nn.Softplus().to(device)
+    vgg_loss_fn = VGGLoss().to(device)
 
     cloudsen_path = os.path.join('./data/CloudSEN12')
     has_cloudsen = os.path.exists(os.path.join(cloudsen_path, 'masks.npy'))
@@ -167,13 +175,13 @@ def train():
             total_iters += 1
             
             if isinstance(batch, dict):
-                real_a = batch['input'].cuda()
-                real_b = batch['target'].cuda()
-                sar = batch['sar'].cuda()
+                real_a = batch['input'].to(device)
+                real_b = batch['target'].to(device)
+                sar = batch['sar'].to(device)
                 if args.use_sar:
                     real_a = torch.cat([real_a, sar], dim=1)
             else:
-                real_a, real_b, _ = batch[0].cuda(), batch[1].cuda(), batch[2].cuda()
+                real_a, real_b, _ = batch[0].to(device), batch[1].to(device), batch[2].to(device)
             
             batchsize = real_a.size(0)
             
@@ -222,11 +230,11 @@ def train():
             head_loss = 0.0
             if has_cloudsen:
                 idx = torch.randint(0, len(csen_images), (batchsize,))
-                c_img = csen_images[idx].cuda()
+                c_img = csen_images[idx].to(device)
                 c_img_4 = c_img[:, [1, 2, 3, 7]]
                 if config.in_ch == 6:
-                    c_img_4 = torch.cat([c_img_4, torch.zeros(batchsize, 2, 256, 256).cuda()], dim=1)
-                c_mask = csen_masks[idx].cuda()
+                    c_img_4 = torch.cat([c_img_4, torch.zeros(batchsize, 2, 256, 256).to(device)], dim=1)
+                c_mask = csen_masks[idx].to(device)
                 head_loss += F.binary_cross_entropy_with_logits(head(c_img_4), c_mask)
             
             pseudo_mask = (torch.abs(real_a[:, :3] - real_b[:, :3]).mean(dim=1, keepdim=True) > 0.2).float()
@@ -235,7 +243,7 @@ def train():
             (loss_g + head_loss).backward()
             opt_gen.step()
 
-            if total_iters % 100 == 0:
+            if total_iters % 10 == 0:
                 p, s = calculate_psnr_ssim(fake_b, real_b)
                 elapsed = time.time() - start_time
                 iters_per_sec = total_iters / elapsed
@@ -252,13 +260,13 @@ def train():
                 with torch.no_grad():
                     for val_batch in validation_data_loader:
                         if isinstance(val_batch, dict):
-                            v_a = val_batch['input'].cuda()
-                            v_b = val_batch['target'].cuda()
-                            v_sar = val_batch['sar'].cuda()
+                            v_a = val_batch['input'].to(device)
+                            v_b = val_batch['target'].to(device)
+                            v_sar = val_batch['sar'].to(device)
                             if args.use_sar:
                                 v_a = torch.cat([v_a, v_sar], dim=1)
                         else:
-                            v_a, v_b = val_batch[0].cuda(), val_batch[1].cuda()
+                            v_a, v_b = val_batch[0].to(device), val_batch[1].to(device)
                             
                         _, v_fake = gen(v_a)
                         vp, vs = calculate_psnr_ssim(v_fake, v_b)
@@ -273,6 +281,9 @@ def train():
                     best_psnr = val_psnr
                     torch.save(gen.state_dict(), 'checkpoints/best_psnr.pth')
                     print("Saved new best model!")
+                if epoch % 1 == 0:
+                    torch.save(gen.state_dict(), f"{config.out_dir}/gen_epoch_{epoch}.pth")
+                    torch.save(dis.state_dict(), f"{config.out_dir}/dis_epoch_{epoch}.pth")
                 gen.train()
 
 if __name__ == '__main__':

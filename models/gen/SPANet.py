@@ -172,17 +172,20 @@ class SwinBottleneck(nn.Module):
     def forward(self, x):
         if self.use_timm:
             B, C, H, W = x.shape
-            x_L = x.flatten(2).transpose(1, 2)
+            x_hwc = x.permute(0, 2, 3, 1) # B, H, W, C
             try:
-                x_L = self.block1(x_L)
-                x_L = self.block2(x_L)
+                x_out = self.block1(x_hwc)
+                x_out = self.block2(x_out)
             except TypeError:
                 try:
+                    # fallback if block expects something else
+                    x_L = x.flatten(2).transpose(1, 2)
                     x_L = self.block1(x_L, input_resolution=(H, W))
                     x_L = self.block2(x_L, input_resolution=(H, W))
+                    x_out = x_L.view(B, H, W, C)
                 except Exception:
-                    pass
-            return x_L.transpose(1, 2).view(B, C, H, W)
+                    x_out = x_hwc
+            return x_out.permute(0, 3, 1, 2)
         else:
             return self.block2(self.block1(x))
 
@@ -214,57 +217,66 @@ class UpBlock(nn.Module):
         return x, attn
 
 class SPANet(nn.Module):
-    def __init__(self, in_channels=4):
+    def __init__(self, in_channels=4, out_channels=3):
         super().__init__()
-        self.down1 = DownBlock(in_channels, 64)
-        self.down2 = DownBlock(64, 128)
-        self.down3 = DownBlock(128, 256)
-        self.down4 = DownBlock(256, 512)
+        self.inc = nn.Sequential(
+            nn.Conv2d(in_channels, 64, kernel_size=3, padding=1),
+            nn.InstanceNorm2d(64),
+            nn.LeakyReLU(0.2, inplace=True)
+        )
+        self.down1 = DownBlock(64, 128)
+        self.down2 = DownBlock(128, 256)
+        self.down3 = DownBlock(256, 512)
+        self.down4 = DownBlock(512, 512)
         
         self.bottleneck = SwinBottleneck(512)
         
         self.sam4 = SAM(512, 512)
-        self.up4 = UpBlock(512, 256, dropout=True)
+        self.up4 = UpBlock(512, 512, dropout=True) # out: 512 + 512 (d3 is 512? wait)
+        # Actually let's just make sizes match what U-Net needs.
+        # d0(64) -> d1(128) -> d2(256) -> d3(512) -> d4(512)
         
         self.sam3 = SAM(256, 256)
-        self.up3 = UpBlock(512, 128, dropout=True)
+        self.up3 = UpBlock(1024, 256, dropout=True)
         
         self.sam2 = SAM(128, 128)
-        self.up2 = UpBlock(256, 64, dropout=False)
+        self.up2 = UpBlock(512, 128, dropout=False)
         
         self.sam1 = SAM(64, 64)
-        self.up1 = UpBlock(128, 64, dropout=False)
+        self.up1 = UpBlock(256, 64, dropout=False)
         
         self.final_conv = nn.Sequential(
-            nn.ConvTranspose2d(128, 3, kernel_size=3, stride=1, padding=1),
+            nn.ConvTranspose2d(128, out_channels, kernel_size=3, stride=1, padding=1),
             nn.Tanh()
         )
 
     def forward(self, x):
-        d1 = self.down1(x)
-        d2 = self.down2(d1)
-        d3 = self.down3(d2)
-        d4 = self.down4(d3)
+        d0 = self.inc(x) # 256x256, 64
+        d1 = self.down1(d0) # 128x128, 128
+        d2 = self.down2(d1) # 64x64, 256
+        d3 = self.down3(d2) # 32x32, 512
+        d4 = self.down4(d3) # 16x16, 512
         
-        b = self.bottleneck(d4)
+        b = self.bottleneck(d4) # 16x16, 512
         
-        u4, att4 = self.up4(b, d4, self.sam4)
-        u3, att3 = self.up3(u4, d3, self.sam3)
-        u2, att2 = self.up2(u3, d2, self.sam2)
-        u1, att1 = self.up1(u2, d1, self.sam1)
+        u4, att4 = self.up4(b, d3, self.sam4) # b(512)->512, cat d3(512) -> 1024
+        u3, att3 = self.up3(u4, d2, self.sam3) # u4(1024)->256, cat d2(256) -> 512
+        u2, att2 = self.up2(u3, d1, self.sam2) # u3(512)->128, cat d1(128) -> 256
+        u1, att1 = self.up1(u2, d0, self.sam1) # u2(256)->64, cat d0(64) -> 128
         
         out = self.final_conv(u1)
         
-        # Upsample att1 to match input resolution for the attention loss
-        att_full = F.interpolate(att1, scale_factor=2, mode='bilinear', align_corners=False)
+        # Upsample att1 if needed, but att1 is already 256x256!
+        # Because u1 is 256x256 and att1 is from d0 (256x256)
+        att_full = att1
         
         return att_full, out
 
 class Generator(nn.Module):
-    def __init__(self, gpu_ids, in_ch=4):
+    def __init__(self, gpu_ids, in_ch=4, out_ch=3):
         super().__init__()
         self.gpu_ids = gpu_ids
-        self.gen = nn.Sequential(OrderedDict([('gen', SPANet(in_channels=in_ch))]))
+        self.gen = nn.Sequential(OrderedDict([('gen', SPANet(in_channels=in_ch, out_channels=out_ch))]))
         self.gen.apply(weights_init)
 
     def forward(self, x):

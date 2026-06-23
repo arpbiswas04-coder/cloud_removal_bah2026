@@ -30,7 +30,7 @@ class TrainDataset(data.Dataset):
     def __getitem__(self, index):
         
         t = cv2.imread(os.path.join(self.config.datasets_dir, 'ground_truth', str(self.imlist[index])), 1).astype(np.float32)
-        x = cv2.imread(os.path.join(self.config.datasets_dir, 'cloudy_image', str(self.imlist[index])), 1).astype(np.float32)
+        x = cv2.imread(os.path.join(self.config.datasets_dir, 'cloudy', str(self.imlist[index])), 1).astype(np.float32)
 
         M = np.clip((t-x).sum(axis=2), 0, 1).astype(np.float32)
         x = x / 255.0
@@ -63,12 +63,12 @@ class TestDataset(data.Dataset):
         self.test_dir = test_dir
         self.in_ch = in_ch
         self.out_ch = out_ch
-        self.test_files = os.listdir(os.path.join(test_dir, 'cloudy_image'))
+        self.test_files = os.listdir(os.path.join(test_dir, 'cloudy'))
 
     def __getitem__(self, index):
         filename = os.path.basename(self.test_files[index])
         
-        x = cv2.imread(os.path.join(self.test_dir, 'cloudy_image', filename), 1).astype(np.float32)
+        x = cv2.imread(os.path.join(self.test_dir, 'cloudy', filename), 1).astype(np.float32)
         x = x / 255.0
         x = x.transpose(2, 0, 1)
         
