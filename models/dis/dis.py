@@ -1,47 +1,52 @@
 import torch
 import torch.nn as nn
-from torch.autograd import Variable
-import numpy as np
-from collections import OrderedDict
+import torch.nn.functional as F
+from models.models_utils import weights_init
 
-from models.layers import CBR
-from models.models_utils import weights_init, print_network
-
-
-class _Discriminator(nn.Module):
-    def __init__(self, in_ch, out_ch):
+class PatchGAN(nn.Module):
+    def __init__(self, in_channels):
         super().__init__()
-        self.in_ch = in_ch
-
-        self.c0_0 = CBR(in_ch, 32, bn=False, sample='down', activation=nn.LeakyReLU(0.2, True), dropout=False)
-        self.c0_1 = CBR(out_ch, 32, bn=False, sample='down', activation=nn.LeakyReLU(0.2, True), dropout=False)
-        self.c1 = CBR(64, 128, bn=True, sample='down', activation=nn.LeakyReLU(0.2, True), dropout=False)
-        self.c2 = CBR(128, 256, bn=True, sample='down', activation=nn.LeakyReLU(0.2, True), dropout=False)
-        self.c3 = CBR(256, 512, bn=True, sample='down', activation=nn.LeakyReLU(0.2, True), dropout=False)
-        self.c4 = nn.Conv2d(512, 1, 3, 1, 1)
+        self.model = nn.Sequential(
+            nn.Conv2d(in_channels, 64, kernel_size=4, stride=2, padding=1),
+            nn.LeakyReLU(0.2, inplace=True),
+            
+            nn.Conv2d(64, 128, kernel_size=4, stride=2, padding=1, bias=False),
+            nn.InstanceNorm2d(128),
+            nn.LeakyReLU(0.2, inplace=True),
+            
+            nn.Conv2d(128, 256, kernel_size=4, stride=2, padding=1, bias=False),
+            nn.InstanceNorm2d(256),
+            nn.LeakyReLU(0.2, inplace=True),
+            
+            nn.Conv2d(256, 512, kernel_size=4, stride=1, padding=1, bias=False),
+            nn.InstanceNorm2d(512),
+            nn.LeakyReLU(0.2, inplace=True),
+            
+            nn.Conv2d(512, 1, kernel_size=4, stride=1, padding=1)
+        )
 
     def forward(self, x):
-        x_0 = x[:, :self.in_ch]
-        x_1 = x[:, self.in_ch:]
-        h = torch.cat((self.c0_0(x_0), self.c0_1(x_1)), 1)
-        h = self.c1(h)
-        h = self.c2(h)
-        h = self.c3(h)
-        h = self.c4(h)
-        return h
-
+        return self.model(x)
 
 class Discriminator(nn.Module):
-    def __init__(self, in_ch, out_ch, gpu_ids):
+    def __init__(self, in_ch, out_ch, gpu_ids=None):
         super().__init__()
         self.gpu_ids = gpu_ids
-
-        self.dis = nn.Sequential(OrderedDict([('dis', _Discriminator(in_ch, out_ch))]))
-
-        self.dis.apply(weights_init)
+        total_channels = in_ch + out_ch
+        
+        self.D1 = PatchGAN(total_channels)
+        self.D2 = PatchGAN(total_channels)
+        
+        self.apply(weights_init)
 
     def forward(self, x):
-        if self.gpu_ids:
-            return nn.parallel.data_parallel(self.dis, x, self.gpu_ids)
+        if self.gpu_ids and len(self.gpu_ids) > 1:
+            d1_out = nn.parallel.data_parallel(self.D1, x, self.gpu_ids)
+            x_down = F.avg_pool2d(x, kernel_size=2)
+            d2_out = nn.parallel.data_parallel(self.D2, x_down, self.gpu_ids)
         else:
-            return self.dis(x)
+            d1_out = self.D1(x)
+            x_down = F.avg_pool2d(x, kernel_size=2)
+            d2_out = self.D2(x_down)
+            
+        return d1_out, d2_out

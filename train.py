@@ -1,185 +1,279 @@
 import os
-import random
-import shutil
-import yaml
-from attrdict import AttrMap
 import time
-
+import argparse
+import yaml
+import numpy as np
 import torch
 from torch import nn
 from torch.backends import cudnn
 from torch import optim
 from torch.utils.data import DataLoader
-from torch.autograd import Variable
 from torch.nn import functional as F
+import torchvision.models as models
+from skimage.metrics import peak_signal_noise_ratio as psnr, structural_similarity as ssim
 
 from data_manager import TrainDataset
+from data.sen12mscr_dataset import SEN12MSCRDataset
 from models.gen.SPANet import Generator
 from models.dis.dis import Discriminator
+from models.cloud_head import CloudDetectionHead
 import utils
-from utils import gpu_manage, save_image, checkpoint
-from eval import test
-from log_report import LogReport
-from log_report import TestReport
 
+class VGGLoss(nn.Module):
+    def __init__(self):
+        super().__init__()
+        vgg = models.vgg16(pretrained=True).features
+        self.slice1 = nn.Sequential(*[vgg[x] for x in range(10)]) # up to conv2_2 (layer 9)
+        self.slice2 = nn.Sequential(*[vgg[x] for x in range(10, 17)]) # up to conv3_3 (layer 16)
+        for param in self.parameters():
+            param.requires_grad = False
 
-def train(config):
-    gpu_manage(config)
+    def forward(self, x, y):
+        x3 = x[:, :3, :, :]
+        y3 = y[:, :3, :, :]
+        h_x1 = self.slice1(x3)
+        h_y1 = self.slice1(y3)
+        h_x2 = self.slice2(h_x1)
+        h_y2 = self.slice2(h_y1)
+        return F.l1_loss(h_x1, h_y1) + F.l1_loss(h_x2, h_y2)
 
-    ### DATASET LOAD ###
+def spectral_consistency_loss(pred, target, mask):
+    non_cloud = 1.0 - mask
+    if non_cloud.sum() < 1:
+        return torch.tensor(0.0).to(pred.device)
+    
+    pred_nc = pred * non_cloud
+    target_nc = target * non_cloud
+    
+    mean_pred = pred_nc.sum(dim=(2,3)) / (non_cloud.sum(dim=(2,3)) + 1e-8)
+    mean_target = target_nc.sum(dim=(2,3)) / (non_cloud.sum(dim=(2,3)) + 1e-8)
+    
+    var_pred = ((pred_nc - mean_pred.unsqueeze(-1).unsqueeze(-1))**2 * non_cloud).sum(dim=(2,3)) / (non_cloud.sum(dim=(2,3)) + 1e-8)
+    var_target = ((target_nc - mean_target.unsqueeze(-1).unsqueeze(-1))**2 * non_cloud).sum(dim=(2,3)) / (non_cloud.sum(dim=(2,3)) + 1e-8)
+    
+    std_pred = torch.sqrt(var_pred + 1e-8)
+    std_target = torch.sqrt(var_target + 1e-8)
+    
+    return F.l1_loss(mean_pred, mean_target) + F.l1_loss(std_pred, std_target)
+
+def calculate_psnr_ssim(pred, target):
+    pred_np = pred.detach().cpu().numpy().transpose(0, 2, 3, 1)
+    target_np = target.detach().cpu().numpy().transpose(0, 2, 3, 1)
+    p, s = 0.0, 0.0
+    for i in range(pred_np.shape[0]):
+        p_img = pred_np[i]
+        t_img = target_np[i]
+        
+        # handle different channel sizes by taking first 3
+        if p_img.shape[-1] > 3:
+            p_img = p_img[:, :, :3]
+            t_img = t_img[:, :, :3]
+            
+        p += psnr(t_img, p_img, data_range=t_img.max() - t_img.min())
+        s += ssim(t_img, p_img, data_range=t_img.max() - t_img.min(), channel_axis=2)
+    return p / pred_np.shape[0], s / pred_np.shape[0]
+
+def parse_args():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--dataset', type=str, default='rice', choices=['rice', 'sen12mscr'])
+    parser.add_argument('--use_sar', action='store_true', default=False)
+    parser.add_argument('--in_channels', type=int, default=-1)
+    parser.add_argument('--max_samples', type=int, default=3000)
+    parser.add_argument('--dataroot', type=str, default='./data/RICE')
+    parser.add_argument('--name', type=str, default='baseline')
+    return parser.parse_args()
+
+def train():
+    args = parse_args()
+    
+    # Load default config
+    with open('config.yml', 'r', encoding='UTF-8') as f:
+        config = yaml.load(f, Loader=yaml.FullLoader)
+    config = argparse.Namespace(**config)
+    
+    # Override with args
+    if args.in_channels == -1:
+        args.in_channels = 6 if args.use_sar else 4
+        
+    config.in_ch = args.in_channels
+    config.out_ch = 4 if args.dataset == 'sen12mscr' else 4 # both now output 4
+    config.datasets_dir = args.dataroot
+    config.out_dir = os.path.join(config.out_dir, args.name)
+    os.makedirs(config.out_dir, exist_ok=True)
+    os.makedirs('checkpoints', exist_ok=True)
+    
     print('===> Loading datasets')
-
-    dataset = TrainDataset(config)
-    print('dataset:', len(dataset))
-    train_size = int((1 - config.validation_size) * len(dataset))
+    if args.dataset == 'rice':
+        dataset = TrainDataset(config)
+    else:
+        dataset = SEN12MSCRDataset(args.dataroot, split='train', max_samples=args.max_samples)
+        
+    train_size = int(0.9 * len(dataset))
     validation_size = len(dataset) - train_size
     train_dataset, validation_dataset = torch.utils.data.random_split(dataset, [train_size, validation_size])
-    print('train dataset:', len(train_dataset))
-    print('validation dataset:', len(validation_dataset))
+    
     training_data_loader = DataLoader(dataset=train_dataset, num_workers=config.threads, batch_size=config.batchsize, shuffle=True)
     validation_data_loader = DataLoader(dataset=validation_dataset, num_workers=config.threads, batch_size=config.validation_batchsize, shuffle=False)
-    
-    ### MODELS LOAD ###
+
     print('===> Loading models')
+    gen = Generator(gpu_ids=config.gpu_ids, in_ch=config.in_ch).cuda()
+    dis = Discriminator(in_ch=config.in_ch, out_ch=config.out_ch, gpu_ids=config.gpu_ids).cuda()
+    head = CloudDetectionHead(in_channels=config.in_ch).cuda()
+    
+    # Pretrained weights loading with channel copy
+    if config.gen_init is not None and os.path.exists(config.gen_init):
+        print(f'Loading pretrained generator from {config.gen_init}')
+        state_dict = torch.load(config.gen_init)
+        model_dict = gen.state_dict()
+        for k, v in state_dict.items():
+            if k in model_dict:
+                if v.shape != model_dict[k].shape:
+                    print(f"Adapting weights for {k}")
+                    new_v = model_dict[k].clone()
+                    new_v[:, :v.shape[1]] = v
+                    # Copy nearest existing channel for extra channels
+                    for c in range(v.shape[1], new_v.shape[1]):
+                        new_v[:, c] = v[:, -1]
+                    model_dict[k] = new_v
+                else:
+                    model_dict[k] = v
+        gen.load_state_dict(model_dict)
 
-    gen = Generator(gpu_ids=config.gpu_ids)
+    opt_gen = optim.Adam(list(gen.parameters()) + list(head.parameters()), lr=config.lr, betas=(config.beta1, 0.999), weight_decay=1e-5)
+    opt_dis = optim.Adam(dis.parameters(), lr=config.lr, betas=(config.beta1, 0.999), weight_decay=1e-5)
 
-    if config.gen_init is not None:
-        param = torch.load(config.gen_init)
-        gen.load_state_dict(param)
-        print('load {} as pretrained model'.format(config.gen_init))
+    criterionL1 = nn.L1Loss().cuda()
+    criterionMSE = nn.MSELoss().cuda()
+    criterionSoftplus = nn.Softplus().cuda()
+    vgg_loss_fn = VGGLoss().cuda()
 
-    dis = Discriminator(in_ch=config.in_ch, out_ch=config.out_ch, gpu_ids=config.gpu_ids)
+    cloudsen_path = os.path.join('./data/CloudSEN12')
+    has_cloudsen = os.path.exists(os.path.join(cloudsen_path, 'masks.npy'))
+    if has_cloudsen:
+        print("Loaded CloudSEN12+ for head training.")
+        csen_images = torch.from_numpy(np.load(os.path.join(cloudsen_path, 'images.npy'))).float()
+        csen_masks = torch.from_numpy(np.load(os.path.join(cloudsen_path, 'masks.npy'))).float()
 
-    if config.dis_init is not None:
-        param = torch.load(config.dis_init)
-        dis.load_state_dict(param)
-        print('load {} as pretrained model'.format(config.dis_init))
-
-    # setup optimizer
-    opt_gen = optim.Adam(gen.parameters(), lr=config.lr, betas=(config.beta1, 0.999), weight_decay=0.00001)
-    opt_dis = optim.Adam(dis.parameters(), lr=config.lr, betas=(config.beta1, 0.999), weight_decay=0.00001)
-
-    real_a = torch.FloatTensor(config.batchsize, config.in_ch, config.width, config.height)
-    real_b = torch.FloatTensor(config.batchsize, config.out_ch, config.width, config.height)
-    M = torch.FloatTensor(config.batchsize, config.width, config.height)
-
-    criterionL1 = nn.L1Loss()
-    criterionMSE = nn.MSELoss()
-    criterionSoftplus = nn.Softplus()
-
-    if config.cuda:
-        gen = gen.cuda()
-        dis = dis.cuda()
-        criterionL1 = criterionL1.cuda()
-        criterionMSE = criterionMSE.cuda()
-        criterionSoftplus = criterionSoftplus.cuda()
-        real_a = real_a.cuda()
-        real_b = real_b.cuda()
-        M = M.cuda()
-
-    real_a = Variable(real_a)
-    real_b = Variable(real_b)
-
-    logreport = LogReport(log_dir=config.out_dir)
-    validationreport = TestReport(log_dir=config.out_dir)
-
-    print('===> begin')
-    start_time=time.time()
-    # main
+    best_psnr = 0.0
+    total_iters = 0
+    start_time = time.time()
+    
     for epoch in range(1, config.epoch + 1):
-        epoch_start_time = time.time()
+        gen.train()
+        head.train()
+        dis.train()
+        
         for iteration, batch in enumerate(training_data_loader, 1):
-            real_a_cpu, real_b_cpu, M_cpu = batch[0], batch[1], batch[2]
-            real_a.data.resize_(real_a_cpu.size()).copy_(real_a_cpu)
-            real_b.data.resize_(real_b_cpu.size()).copy_(real_b_cpu)
-            M.data.resize_(M_cpu.size()).copy_(M_cpu)
-            att, fake_b = gen.forward(real_a)
-
-            ################
-            ### Update D ###
-            ################
+            total_iters += 1
             
+            if isinstance(batch, dict):
+                real_a = batch['input'].cuda()
+                real_b = batch['target'].cuda()
+                sar = batch['sar'].cuda()
+                if args.use_sar:
+                    real_a = torch.cat([real_a, sar], dim=1)
+            else:
+                real_a, real_b, _ = batch[0].cuda(), batch[1].cuda(), batch[2].cuda()
+            
+            batchsize = real_a.size(0)
+            
+            att, fake_b = gen(real_a)
+            pred_mask = head(real_a)
+            mask_sig = torch.sigmoid(pred_mask)
+
+            ### Update D ###
             opt_dis.zero_grad()
-
-            # train with fake
             fake_ab = torch.cat((real_a, fake_b), 1)
-            pred_fake = dis.forward(fake_ab.detach())
-            batchsize, _, w, h = pred_fake.size()
+            pred_fake_1, pred_fake_2 = dis(fake_ab.detach())
+            loss_d_fake = (criterionSoftplus(pred_fake_1).mean() + criterionSoftplus(pred_fake_2).mean()) / 2.0
 
-            loss_d_fake = torch.sum(criterionSoftplus(pred_fake)) / batchsize / w / h
-
-            # train with real
             real_ab = torch.cat((real_a, real_b), 1)
-            pred_real = dis.forward(real_ab)
-            loss_d_real = torch.sum(criterionSoftplus(-pred_real)) / batchsize / w / h
+            pred_real_1, pred_real_2 = dis(real_ab)
+            loss_d_real = (criterionSoftplus(-pred_real_1).mean() + criterionSoftplus(-pred_real_2).mean()) / 2.0
 
-            # Combined loss
             loss_d = loss_d_fake + loss_d_real
-
             loss_d.backward()
-
             if epoch % config.minimax == 0:
                 opt_dis.step()
 
-            ################
-            ### Update G ###
-            ################
-            
+            ### Update G & Head ###
             opt_gen.zero_grad()
-
-            # First, G(A) should fake the discriminator
             fake_ab = torch.cat((real_a, fake_b), 1)
-            pred_fake = dis.forward(fake_ab)
-            loss_g_gan = torch.sum(criterionSoftplus(-pred_fake)) / batchsize / w / h
+            pred_fake_1, pred_fake_2 = dis(fake_ab)
+            loss_g_gan = (criterionSoftplus(-pred_fake_1).mean() + criterionSoftplus(-pred_fake_2).mean()) / 2.0
 
-            # Second, G(A) = B
             loss_g_l1 = criterionL1(fake_b, real_b) * config.lamb
-            loss_g_att = criterionMSE(att[:,0,:,:], M)
-            loss_g = loss_g_gan + loss_g_l1 + loss_g_att
+            
+            # Use generated mask as attention target
+            att_target = mask_sig.detach()
+            # If attention is multi-channel, match it
+            if att.shape[1] == 4:
+                att_target = att_target.repeat(1, 4, 1, 1)
+            elif att.shape[1] == 1:
+                pass
+            loss_g_att = criterionMSE(att, att_target) * 0.1
+            
+            loss_perceptual = vgg_loss_fn(fake_b, real_b) * 0.1
+            loss_spectral = spectral_consistency_loss(fake_b, real_b, mask_sig.detach()) * 0.05
+            
+            loss_g = loss_g_gan + loss_g_l1 + loss_g_att + loss_perceptual + loss_spectral
 
-            loss_g.backward()
+            # Cloud head loss
+            head_loss = 0.0
+            if has_cloudsen:
+                idx = torch.randint(0, len(csen_images), (batchsize,))
+                c_img = csen_images[idx].cuda()
+                c_img_4 = c_img[:, [1, 2, 3, 7]]
+                if config.in_ch == 6:
+                    c_img_4 = torch.cat([c_img_4, torch.zeros(batchsize, 2, 256, 256).cuda()], dim=1)
+                c_mask = csen_masks[idx].cuda()
+                head_loss += F.binary_cross_entropy_with_logits(head(c_img_4), c_mask)
+            
+            pseudo_mask = (torch.abs(real_a[:, :3] - real_b[:, :3]).mean(dim=1, keepdim=True) > 0.2).float()
+            head_loss += F.binary_cross_entropy_with_logits(pred_mask, pseudo_mask)
 
+            (loss_g + head_loss).backward()
             opt_gen.step()
 
-            # log
-            if iteration % 10 == 0:
-                print("===> Epoch[{}]({}/{}): loss_d_fake: {:.4f} loss_d_real: {:.4f} loss_g_gan: {:.4f} loss_g_l1: {:.4f}".format(
-                epoch, iteration, len(training_data_loader), loss_d_fake.item(), loss_d_real.item(), loss_g_gan.item(), loss_g_l1.item()))
+            if total_iters % 100 == 0:
+                p, s = calculate_psnr_ssim(fake_b, real_b)
+                elapsed = time.time() - start_time
+                iters_per_sec = total_iters / elapsed
+                iters_left = (config.epoch * len(training_data_loader)) - total_iters
+                eta_hrs = (iters_left / iters_per_sec) / 3600
                 
-                log = {}
-                log['epoch'] = epoch
-                log['iteration'] = len(training_data_loader) * (epoch-1) + iteration
-                log['gen/loss'] = loss_g.item()
-                log['dis/loss'] = loss_d.item()
+                print(f"Epoch {epoch} [{iteration}/{len(training_data_loader)}] "
+                      f"L_D: {loss_d.item():.3f} L_G: {loss_g.item():.3f} "
+                      f"PSNR: {p:.2f} SSIM: {s:.3f} | ETA: {eta_hrs:.2f}h")
 
-                logreport(log)
-
-        print('epoch', epoch, 'finished, use time', time.time() - epoch_start_time)
-        with torch.no_grad():
-            log_validation = test(config, validation_data_loader, gen, criterionMSE, epoch)
-            validationreport(log_validation)
-        print('validation finished')
-        if epoch % config.snapshot_interval == 0:
-            checkpoint(config, epoch, gen, dis)
-
-        logreport.save_lossgraph()
-        validationreport.save_lossgraph()
-    print('training time:', time.time() - start_time)
-
+            if total_iters % 500 == 0:
+                gen.eval()
+                val_psnr, val_ssim = 0.0, 0.0
+                with torch.no_grad():
+                    for val_batch in validation_data_loader:
+                        if isinstance(val_batch, dict):
+                            v_a = val_batch['input'].cuda()
+                            v_b = val_batch['target'].cuda()
+                            v_sar = val_batch['sar'].cuda()
+                            if args.use_sar:
+                                v_a = torch.cat([v_a, v_sar], dim=1)
+                        else:
+                            v_a, v_b = val_batch[0].cuda(), val_batch[1].cuda()
+                            
+                        _, v_fake = gen(v_a)
+                        vp, vs = calculate_psnr_ssim(v_fake, v_b)
+                        val_psnr += vp
+                        val_ssim += vs
+                        
+                val_psnr /= len(validation_data_loader)
+                val_ssim /= len(validation_data_loader)
+                print(f"===> Validation PSNR: {val_psnr:.2f} | SSIM: {val_ssim:.3f}")
+                
+                if val_psnr > best_psnr:
+                    best_psnr = val_psnr
+                    torch.save(gen.state_dict(), 'checkpoints/best_psnr.pth')
+                    print("Saved new best model!")
+                gen.train()
 
 if __name__ == '__main__':
-    with open('config.yml', 'r', encoding='UTF-8') as f:
-        config = yaml.load(f, Loader=yaml.FullLoader)
-    config = AttrMap(config)
-
-    utils.make_manager()
-    n_job = utils.job_increment()
-    config.out_dir = os.path.join(config.out_dir, '{:06}'.format(n_job))
-    os.makedirs(config.out_dir)
-    print('Job number: {:04d}'.format(n_job))
-
-    # 保存本次训练时的配置
-    shutil.copyfile('config.yml', os.path.join(config.out_dir, 'config.yml'))
-
-    train(config)
+    train()

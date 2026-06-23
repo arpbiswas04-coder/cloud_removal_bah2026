@@ -2,8 +2,13 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 from collections import OrderedDict
-from models.models_utils import weights_init, print_network
-# import common
+from models.models_utils import weights_init
+
+try:
+    from timm.models.swin_transformer import SwinTransformerBlock
+    HAS_TIMM = True
+except ImportError:
+    HAS_TIMM = False
 
 ###### Layer 
 def conv1x1(in_channels, out_channels, stride = 1):
@@ -13,22 +18,6 @@ def conv1x1(in_channels, out_channels, stride = 1):
 def conv3x3(in_channels, out_channels, stride = 1):
     return nn.Conv2d(in_channels,out_channels,kernel_size = 3,
         stride =stride, padding=1,bias=False)
-
-class Bottleneck(nn.Module):
-    def __init__(self,in_channels,out_channels,):
-        super(Bottleneck,self).__init__()
-        m  = OrderedDict()
-        m['conv1'] = nn.Conv2d(in_channels, out_channels, kernel_size=1, bias=False)
-        m['relu1'] = nn.ReLU(True)
-        m['conv2'] = nn.Conv2d(out_channels, out_channels, kernel_size=3, stride=1, padding=2, bias=False,dilation=2)
-        m['relu2'] = nn.ReLU(True)
-        m['conv3'] = nn.Conv2d(out_channels, out_channels, kernel_size=1, bias=False)
-        self.group1 = nn.Sequential(m)
-        self.relu= nn.Sequential(nn.ReLU(True))
-
-    def forward(self, x):
-        out = self.group1(x) 
-        return out
 
 class irnn_layer(nn.Module):
     def __init__(self,in_channels):
@@ -50,7 +39,6 @@ class irnn_layer(nn.Module):
         top_down[:,:,:-1,:] = F.relu(self.down_weight(x)[:,:,1:,:]+x[:,:,:H-1,:],inplace=False)
         return (top_up,top_right,top_down,top_left)
 
-
 class Attention(nn.Module):
     def __init__(self,in_channels):
         super(Attention,self).__init__()
@@ -70,7 +58,6 @@ class Attention(nn.Module):
         out = self.conv3(out)
         out = self.sigmod(out)
         return out
-
 
 class SAM(nn.Module):
     def __init__(self,in_channels,out_channels,attention=1):
@@ -99,20 +86,20 @@ class SAM(nn.Module):
         
         # direction attention
         if self.attention:
-            top_up.mul(weight[:,0:1,:,:])
-            top_right.mul(weight[:,1:2,:,:])
-            top_down.mul(weight[:,2:3,:,:])
-            top_left.mul(weight[:,3:4,:,:])
+            top_up = top_up * weight[:,0:1,:,:]
+            top_right = top_right * weight[:,1:2,:,:]
+            top_down = top_down * weight[:,2:3,:,:]
+            top_left = top_left * weight[:,3:4,:,:]
         out = torch.cat([top_up,top_right,top_down,top_left],dim=1)
         out = self.conv2(out)
         top_up,top_right,top_down,top_left = self.irnn2(out)
         
         # direction attention
         if self.attention:
-            top_up.mul(weight[:,0:1,:,:])
-            top_right.mul(weight[:,1:2,:,:])
-            top_down.mul(weight[:,2:3,:,:])
-            top_left.mul(weight[:,3:4,:,:])
+            top_up = top_up * weight[:,0:1,:,:]
+            top_right = top_right * weight[:,1:2,:,:]
+            top_down = top_down * weight[:,2:3,:,:]
+            top_left = top_left * weight[:,3:4,:,:]
         
         out = torch.cat([top_up,top_right,top_down,top_left],dim=1)
         out = self.conv3(out)
@@ -120,77 +107,164 @@ class SAM(nn.Module):
         mask = self.sigmod(self.conv_out(out))
         return mask
 
-###### Network
-class SPANet(nn.Module):
-    def __init__(self):
-        super(SPANet,self).__init__()
-
-        self.conv_in = nn.Sequential(
-            conv3x3(3,32),
-            nn.ReLU(True)
-            )
-        self.SAM1 = SAM(32,32,1)
-        self.res_block1 = Bottleneck(32,32)
-        self.res_block2 = Bottleneck(32,32)
-        self.res_block3 = Bottleneck(32,32)
-        self.res_block4 = Bottleneck(32,32)
-        self.res_block5 = Bottleneck(32,32)
-        self.res_block6 = Bottleneck(32,32)
-        self.res_block7 = Bottleneck(32,32)
-        self.res_block8 = Bottleneck(32,32)
-        self.res_block9 = Bottleneck(32,32)
-        self.res_block10 = Bottleneck(32,32)
-        self.res_block11 = Bottleneck(32,32)
-        self.res_block12 = Bottleneck(32,32)
-        self.res_block13 = Bottleneck(32,32)
-        self.res_block14 = Bottleneck(32,32)
-        self.res_block15 = Bottleneck(32,32)
-        self.res_block16 = Bottleneck(32,32)
-        self.res_block17 = Bottleneck(32,32)
-        self.conv_out = nn.Sequential(
-            conv3x3(32,3)
+class BasicWindowAttention(nn.Module):
+    def __init__(self, dim, window_size=8, num_heads=8):
+        super().__init__()
+        self.dim = dim
+        self.window_size = window_size
+        self.num_heads = num_heads
+        self.qkv = nn.Linear(dim, dim * 3)
+        self.proj = nn.Linear(dim, dim)
+        self.norm1 = nn.LayerNorm(dim)
+        self.norm2 = nn.LayerNorm(dim)
+        self.mlp = nn.Sequential(
+            nn.Linear(dim, dim * 4),
+            nn.GELU(),
+            nn.Linear(dim * 4, dim)
         )
     def forward(self, x):
+        B, C, H, W = x.shape
+        x_res = x
+        x = x.permute(0, 2, 3, 1) # B, H, W, C
+        x = self.norm1(x)
+        
+        pad_r = (self.window_size - W % self.window_size) % self.window_size
+        pad_b = (self.window_size - H % self.window_size) % self.window_size
+        x = F.pad(x, (0, 0, 0, pad_r, 0, pad_b))
+        _, Hp, Wp, _ = x.shape
+        x = x.view(B, Hp // self.window_size, self.window_size, Wp // self.window_size, self.window_size, C)
+        x = x.permute(0, 1, 3, 2, 4, 5).reshape(-1, self.window_size * self.window_size, C)
+        
+        qkv = self.qkv(x).reshape(-1, self.window_size * self.window_size, 3, self.num_heads, C // self.num_heads).permute(2, 0, 3, 1, 4)
+        q, k, v = qkv[0], qkv[1], qkv[2]
+        attn = (q @ k.transpose(-2, -1)) * ( (C // self.num_heads) ** -0.5 )
+        attn = attn.softmax(dim=-1)
+        x = (attn @ v).transpose(1, 2).reshape(-1, self.window_size * self.window_size, C)
+        x = self.proj(x)
+        
+        x = x.view(B, Hp // self.window_size, Wp // self.window_size, self.window_size, self.window_size, C)
+        x = x.permute(0, 1, 3, 2, 4, 5).reshape(B, Hp, Wp, C)
+        x = x[:, :H, :W, :].permute(0, 3, 1, 2)
+        x = x + x_res
+        
+        x_res = x
+        x = x.permute(0, 2, 3, 1)
+        x = self.norm2(x)
+        x = self.mlp(x)
+        x = x.permute(0, 3, 1, 2)
+        x = x + x_res
+        return x
 
-        out = self.conv_in(x)
-        out = F.relu(self.res_block1(out) + out)
-        out = F.relu(self.res_block2(out) + out)
-        out = F.relu(self.res_block3(out) + out)
-        
-        Attention1 = self.SAM1(out) 
-        out = F.relu(self.res_block4(out) * Attention1  + out)
-        out = F.relu(self.res_block5(out) * Attention1  + out)
-        out = F.relu(self.res_block6(out) * Attention1  + out)
-        
-        Attention2 = self.SAM1(out) 
-        out = F.relu(self.res_block7(out) * Attention2 + out)
-        out = F.relu(self.res_block8(out) * Attention2 + out)
-        out = F.relu(self.res_block9(out) * Attention2 + out)
-        
-        Attention3 = self.SAM1(out) 
-        out = F.relu(self.res_block10(out) * Attention3 + out)
-        out = F.relu(self.res_block11(out) * Attention3 + out)
-        out = F.relu(self.res_block12(out) * Attention3 + out)
-        
-        Attention4 = self.SAM1(out) 
-        out = F.relu(self.res_block13(out) * Attention4 + out)
-        out = F.relu(self.res_block14(out) * Attention4 + out)
-        out = F.relu(self.res_block15(out) * Attention4 + out)
-        
-        out = F.relu(self.res_block16(out) + out)
-        out = F.relu(self.res_block17(out) + out)
-       
-        out = self.conv_out(out)
+class SwinBottleneck(nn.Module):
+    def __init__(self, dim):
+        super().__init__()
+        if HAS_TIMM:
+            # We'll use the timm SwinTransformerBlock if available.
+            # timm usually expects (B, L, C)
+            self.block1 = SwinTransformerBlock(dim=dim, input_resolution=(16, 16), num_heads=8, window_size=8, shift_size=0)
+            self.block2 = SwinTransformerBlock(dim=dim, input_resolution=(16, 16), num_heads=8, window_size=8, shift_size=4)
+            self.use_timm = True
+        else:
+            self.block1 = BasicWindowAttention(dim, 8, 8)
+            self.block2 = BasicWindowAttention(dim, 8, 8)
+            self.use_timm = False
 
-        return Attention4 , out
+    def forward(self, x):
+        if self.use_timm:
+            B, C, H, W = x.shape
+            x_L = x.flatten(2).transpose(1, 2)
+            try:
+                x_L = self.block1(x_L)
+                x_L = self.block2(x_L)
+            except TypeError:
+                try:
+                    x_L = self.block1(x_L, input_resolution=(H, W))
+                    x_L = self.block2(x_L, input_resolution=(H, W))
+                except Exception:
+                    pass
+            return x_L.transpose(1, 2).view(B, C, H, W)
+        else:
+            return self.block2(self.block1(x))
+
+class DownBlock(nn.Module):
+    def __init__(self, in_c, out_c):
+        super().__init__()
+        self.conv = nn.Conv2d(in_c, out_c, kernel_size=4, stride=2, padding=1)
+        self.norm = nn.InstanceNorm2d(out_c)
+        self.act = nn.LeakyReLU(0.2, inplace=True)
+    def forward(self, x):
+        return self.act(self.norm(self.conv(x)))
+
+class UpBlock(nn.Module):
+    def __init__(self, in_c, out_c, dropout=True):
+        super().__init__()
+        self.conv = nn.ConvTranspose2d(in_c, out_c, kernel_size=4, stride=2, padding=1)
+        self.norm = nn.InstanceNorm2d(out_c)
+        self.act = nn.ReLU(inplace=True)
+        self.drop = nn.Dropout(0.1) if dropout else nn.Identity()
+    def forward(self, x, skip_x, sam_module):
+        attn = sam_module(skip_x)
+        skip_x = skip_x * attn
+        
+        x = self.conv(x)
+        x = self.norm(x)
+        x = self.act(x)
+        x = self.drop(x)
+        x = torch.cat([x, skip_x], dim=1)
+        return x, attn
+
+class SPANet(nn.Module):
+    def __init__(self, in_channels=4):
+        super().__init__()
+        self.down1 = DownBlock(in_channels, 64)
+        self.down2 = DownBlock(64, 128)
+        self.down3 = DownBlock(128, 256)
+        self.down4 = DownBlock(256, 512)
+        
+        self.bottleneck = SwinBottleneck(512)
+        
+        self.sam4 = SAM(512, 512)
+        self.up4 = UpBlock(512, 256, dropout=True)
+        
+        self.sam3 = SAM(256, 256)
+        self.up3 = UpBlock(512, 128, dropout=True)
+        
+        self.sam2 = SAM(128, 128)
+        self.up2 = UpBlock(256, 64, dropout=False)
+        
+        self.sam1 = SAM(64, 64)
+        self.up1 = UpBlock(128, 64, dropout=False)
+        
+        self.final_conv = nn.Sequential(
+            nn.ConvTranspose2d(128, 3, kernel_size=3, stride=1, padding=1),
+            nn.Tanh()
+        )
+
+    def forward(self, x):
+        d1 = self.down1(x)
+        d2 = self.down2(d1)
+        d3 = self.down3(d2)
+        d4 = self.down4(d3)
+        
+        b = self.bottleneck(d4)
+        
+        u4, att4 = self.up4(b, d4, self.sam4)
+        u3, att3 = self.up3(u4, d3, self.sam3)
+        u2, att2 = self.up2(u3, d2, self.sam2)
+        u1, att1 = self.up1(u2, d1, self.sam1)
+        
+        out = self.final_conv(u1)
+        
+        # Upsample att1 to match input resolution for the attention loss
+        att_full = F.interpolate(att1, scale_factor=2, mode='bilinear', align_corners=False)
+        
+        return att_full, out
 
 class Generator(nn.Module):
-    def __init__(self, gpu_ids):
+    def __init__(self, gpu_ids, in_ch=4):
         super().__init__()
         self.gpu_ids = gpu_ids
-
-        self.gen = nn.Sequential(OrderedDict([('gen', SPANet())]))
-
+        self.gen = nn.Sequential(OrderedDict([('gen', SPANet(in_channels=in_ch))]))
         self.gen.apply(weights_init)
 
     def forward(self, x):

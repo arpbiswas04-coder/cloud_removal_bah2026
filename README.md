@@ -154,5 +154,30 @@ E-mail: penn000@foxmail.com
 }
 ```
 
+## BAH 2026 Improvements
 
+This repository has been upgraded for the Bharatiya Antariksh Hackathon 2026 (BAH 2026), targeting cloud removal over India's NER using Sentinel-2 and Sentinel-1 (SAR) data. Key upgrades include:
+- U-Net Generator with Swin Transformer bottleneck and attention gates.
+- Multi-scale PatchGAN Discriminator.
+- Jointly trained Automatic Cloud Mask Head.
+- Perceptual (VGG-16) and Spectral Consistency Losses.
+- FastAPI-based Inference Server.
 
+### Quick Start Commands
+
+```bash
+# Install
+pip install torch torchvision timm kornia rasterio fastapi uvicorn scikit-image pillow numpy pandas tqdm tacoreader mlstac
+
+# Download data (~18 GB)
+cd cloud_removal && python download_data.py
+
+# Train
+python train.py --dataset sen12mscr --use_sar --max_samples 3000 --name bah2026
+
+# Evaluate
+python evaluate.py --checkpoint checkpoints/best_psnr.pth --dataroot data/SEN12MSCR
+
+# Serve
+uvicorn serve.app:app --host 0.0.0.0 --port 8000
+```
